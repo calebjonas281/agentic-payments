@@ -77,6 +77,29 @@ async def _init_schema(db: aiosqlite.Connection) -> None:
             sats_credited    INTEGER NOT NULL
         )
     """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS stripe_subscriptions (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+            subscription_id TEXT    NOT NULL UNIQUE,
+            customer_id     TEXT    NOT NULL,
+            sats_per_cycle  INTEGER NOT NULL,
+            interval        TEXT    NOT NULL,
+            status          TEXT    NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active', 'canceled'))
+        )
+    """)
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS stripe_subscription_credits (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+            invoice_id       TEXT    NOT NULL UNIQUE,
+            subscription_id  TEXT    NOT NULL,
+            amount_usd_cents INTEGER NOT NULL,
+            tax_usd_cents    INTEGER NOT NULL DEFAULT 0,
+            sats_credited    INTEGER NOT NULL
+        )
+    """)
     await db.commit()
 
 
@@ -306,6 +329,90 @@ async def record_stripe_topup(
         ON CONFLICT(session_id) DO NOTHING
         """,
         (session_id, amount_usd_cents, tax_usd_cents, sats_credited),
+    )
+    await db.commit()
+
+
+async def record_stripe_subscription(
+    *,
+    subscription_id: str,
+    customer_id: str,
+    sats_per_cycle: int,
+    interval: str,
+) -> None:
+    db = await get_db()
+    await db.execute(
+        """
+        INSERT INTO stripe_subscriptions
+            (subscription_id, customer_id, sats_per_cycle, interval, status)
+        VALUES (?, ?, ?, ?, 'active')
+        ON CONFLICT(subscription_id) DO NOTHING
+        """,
+        (subscription_id, customer_id, sats_per_cycle, interval),
+    )
+    await db.commit()
+
+
+async def get_stripe_subscription(subscription_id: str) -> dict | None:
+    db = await get_db()
+    rows = await db.execute_fetchall(
+        "SELECT * FROM stripe_subscriptions WHERE subscription_id = ?",
+        (subscription_id,),
+    )
+    return dict(rows[0]) if rows else None
+
+
+async def get_active_stripe_subscription() -> dict | None:
+    """Return the most recently created active subscription, if any.
+
+    This app supports one active recurring top-up at a time.
+    """
+    db = await get_db()
+    rows = await db.execute_fetchall(
+        """
+        SELECT * FROM stripe_subscriptions
+        WHERE status = 'active'
+        ORDER BY id DESC LIMIT 1
+        """,
+    )
+    return dict(rows[0]) if rows else None
+
+
+async def set_stripe_subscription_status(subscription_id: str, status: str) -> None:
+    db = await get_db()
+    await db.execute(
+        "UPDATE stripe_subscriptions SET status = ? WHERE subscription_id = ?",
+        (status, subscription_id),
+    )
+    await db.commit()
+
+
+async def stripe_invoice_processed(invoice_id: str) -> bool:
+    """Check if a subscription invoice has already been credited (webhook dedup guard)."""
+    db = await get_db()
+    rows = await db.execute_fetchall(
+        "SELECT 1 FROM stripe_subscription_credits WHERE invoice_id = ?", (invoice_id,)
+    )
+    return len(rows) > 0
+
+
+async def record_stripe_subscription_credit(
+    *,
+    invoice_id: str,
+    subscription_id: str,
+    amount_usd_cents: int,
+    tax_usd_cents: int,
+    sats_credited: int,
+) -> None:
+    db = await get_db()
+    await db.execute(
+        """
+        INSERT INTO stripe_subscription_credits
+            (invoice_id, subscription_id, amount_usd_cents, tax_usd_cents, sats_credited)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(invoice_id) DO NOTHING
+        """,
+        (invoice_id, subscription_id, amount_usd_cents, tax_usd_cents, sats_credited),
     )
     await db.commit()
 

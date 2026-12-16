@@ -1542,6 +1542,25 @@
         <div id="card-fund-error" style="display:none;color:#e5484d;font-size:12px;margin-top:6px;"></div>
       </div>
       <div style="border-top:1px solid var(--border);margin-top:18px;padding-top:16px;">
+        <h2 style="font-size:14px;margin-bottom:6px;">Recurring Top-up</h2>
+        <p style="font-size:12px;color:var(--text-faint);margin-bottom:12px;">Subscribe once and get auto-charged on a schedule.</p>
+        <div id="sub-active-row" style="display:none;">
+          <div class="wallet-balance-line" id="sub-active-status"></div>
+          <button class="modal-btn modal-btn-secondary" id="sub-cancel-btn" style="width:100%;margin-top:8px;">Cancel Subscription</button>
+        </div>
+        <div id="sub-form-row">
+          <div class="modal-row">
+            <input type="number" id="sub-usd" placeholder="Amount in USD (e.g. 10)" min="1" step="0.01" style="flex:1;" />
+            <select id="sub-interval" style="background:var(--surface);border:1px solid var(--border);color:var(--text);font-family:inherit;font-size:14px;padding:8px 10px;border-radius:6px;outline:none;">
+              <option value="week">Weekly</option>
+              <option value="month" selected>Monthly</option>
+            </select>
+          </div>
+          <button class="modal-btn" id="sub-btn" style="width:100%;">Subscribe</button>
+        </div>
+        <div id="sub-error" style="display:none;color:#e5484d;font-size:12px;margin-top:6px;"></div>
+      </div>
+      <div style="border-top:1px solid var(--border);margin-top:18px;padding-top:16px;">
         <h2 style="font-size:14px;margin-bottom:12px;">Spending Limits</h2>
         <div class="modal-row">
           <div style="flex:1;">
@@ -2343,6 +2362,84 @@
       }
     });
 
+    // ---- Recurring Top-up (Stripe subscription) ----
+    const subBtn = document.getElementById('sub-btn');
+    const subUsdEl = document.getElementById('sub-usd');
+    const subIntervalEl = document.getElementById('sub-interval');
+    const subError = document.getElementById('sub-error');
+    const subActiveRow = document.getElementById('sub-active-row');
+    const subActiveStatus = document.getElementById('sub-active-status');
+    const subFormRow = document.getElementById('sub-form-row');
+    const subCancelBtn = document.getElementById('sub-cancel-btn');
+
+    async function refreshSubscriptionStatus() {
+      try {
+        const res = await fetch('/wallet/subscription');
+        const data = await res.json();
+        const sub = data.subscription;
+        if (sub) {
+          subActiveStatus.textContent =
+            `Active: ${sub.sats_per_cycle.toLocaleString()} sats / ${sub.interval}`;
+          subActiveRow.style.display = 'block';
+          subFormRow.style.display = 'none';
+        } else {
+          subActiveRow.style.display = 'none';
+          subFormRow.style.display = 'block';
+        }
+      } catch (e) {}
+    }
+
+    subBtn.addEventListener('click', async () => {
+      const amountUsd = parseFloat(subUsdEl.value);
+      if (!amountUsd || amountUsd <= 0) { subUsdEl.focus(); return; }
+
+      subBtn.disabled = true;
+      subBtn.textContent = '...';
+      subError.style.display = 'none';
+
+      try {
+        const res = await fetch('/wallet/fund/card/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ amount_usd: amountUsd, interval: subIntervalEl.value }),
+        });
+        const data = await res.json();
+        if (data.error) {
+          subError.textContent = data.error;
+          subError.style.display = 'block';
+          return;
+        }
+        window.location.href = data.url;
+      } catch (e) {
+        subError.textContent = 'Error: ' + e.message;
+        subError.style.display = 'block';
+      } finally {
+        subBtn.disabled = false;
+        subBtn.textContent = 'Subscribe';
+      }
+    });
+
+    subCancelBtn.addEventListener('click', async () => {
+      subCancelBtn.disabled = true;
+      subCancelBtn.textContent = '...';
+      try {
+        const res = await fetch('/wallet/subscription/cancel', { method: 'POST' });
+        const data = await res.json();
+        if (data.error) {
+          subError.textContent = data.error;
+          subError.style.display = 'block';
+        } else {
+          await refreshSubscriptionStatus();
+        }
+      } catch (e) {
+        subError.textContent = 'Error: ' + e.message;
+        subError.style.display = 'block';
+      } finally {
+        subCancelBtn.disabled = false;
+        subCancelBtn.textContent = 'Cancel Subscription';
+      }
+    });
+
     // Returning from a Stripe Checkout redirect
     (function handleStripeRedirect() {
       const params = new URLSearchParams(window.location.search);
@@ -2354,6 +2451,7 @@
       invoiceArea.classList.remove('active');
       refreshModalBalance();
       loadBudgetSettings();
+      refreshSubscriptionStatus();
 
       const demoMsg = document.getElementById('demo-funded-msg');
       const demoSub = document.getElementById('demo-funded-sub');
@@ -2382,7 +2480,7 @@
       invoiceArea.classList.remove('active');
       document.getElementById('demo-funded-msg').style.display = 'none';
       fundAmountEl.value = '';
-      await Promise.all([refreshModalBalance(), loadBudgetSettings()]);
+      await Promise.all([refreshModalBalance(), loadBudgetSettings(), refreshSubscriptionStatus()]);
     });
 
     closeModalBtn.addEventListener('click', () => {

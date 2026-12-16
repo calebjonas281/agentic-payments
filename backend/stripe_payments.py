@@ -17,11 +17,18 @@ from backend.config import (
 )
 from backend.db import (
     credit_demo_funded_sats,
+    get_stripe_subscription,
+    record_stripe_subscription,
+    record_stripe_subscription_credit,
     record_stripe_topup,
+    set_stripe_subscription_status,
+    stripe_invoice_processed,
     stripe_session_processed,
 )
 
 stripe.api_key = STRIPE_SECRET_KEY
+
+SUBSCRIPTION_INTERVALS = ("week", "month")
 
 
 class StripeError(Exception):
@@ -71,26 +78,61 @@ async def create_topup_checkout_session(amount_usd: float) -> dict:
     return {"url": session.url, "session_id": session.id}
 
 
-async def handle_webhook_event(payload: bytes, sig_header: str) -> dict:
-    """Verify a Stripe webhook event and credit the wallet on a completed checkout.
+async def create_subscription_checkout_session(amount_usd: float, interval: str) -> dict:
+    """Create a Stripe Checkout Session for a recurring card top-up.
 
-    Idempotent — Stripe retries webhook deliveries, so a session already
-    recorded in stripe_topups is skipped rather than double-credited.
+    Each successful billing cycle (invoice.paid) credits sats_per_cycle to the
+    demo wallet — see handle_webhook_event. Metadata on the Checkout Session is
+    copied onto the resulting Subscription object, so it's still readable there.
     """
-    if not STRIPE_WEBHOOK_SECRET:
-        raise StripeError("Stripe webhook is not configured — set STRIPE_WEBHOOK_SECRET")
+    if not STRIPE_SECRET_KEY:
+        raise StripeError("Stripe is not configured — set STRIPE_SECRET_KEY")
+    if amount_usd <= 0:
+        raise StripeError("amount_usd must be positive")
+    if interval not in SUBSCRIPTION_INTERVALS:
+        raise StripeError(f"interval must be one of {SUBSCRIPTION_INTERVALS}")
+
+    sats = usd_to_sats(amount_usd)
+    cents = round(amount_usd * 100)
 
     try:
-        event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
-    except (ValueError, stripe.error.SignatureVerificationError) as e:
-        raise StripeError(f"Invalid webhook payload: {e}") from e
+        session = stripe.checkout.Session.create(
+            mode="subscription",
+            line_items=[
+                {
+                    "price_data": {
+                        "currency": "usd",
+                        "product_data": {
+                            "name": f"Mintty recurring top-up — {sats:,} sats / {interval}"
+                        },
+                        "unit_amount": cents,
+                        "recurring": {"interval": interval},
+                    },
+                    "quantity": 1,
+                }
+            ],
+            automatic_tax={"enabled": True},
+            billing_address_collection="required",
+            success_url=f"{BASE_URL}/?funded=1&session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{BASE_URL}/?funded=0",
+            subscription_data={"metadata": {"sats_per_cycle": str(sats), "interval": interval}},
+            metadata={"sats_per_cycle": str(sats), "interval": interval},
+        )
+    except stripe.error.StripeError as e:
+        raise StripeError(str(e)) from e
 
-    if event["type"] != "checkout.session.completed":
-        return {"handled": False}
+    return {"url": session.url, "session_id": session.id}
 
-    # event["data"]["object"] is a StripeObject, not a plain dict — .to_dict()
-    # first so the .get() calls below work.
-    session = event["data"]["object"].to_dict()
+
+async def cancel_subscription(subscription_id: str) -> None:
+    try:
+        stripe.Subscription.cancel(subscription_id)
+    except stripe.error.StripeError as e:
+        raise StripeError(str(e)) from e
+    await set_stripe_subscription_status(subscription_id, "canceled")
+
+
+async def _handle_onetime_checkout_completed(session: dict) -> dict:
     if session.get("payment_status") != "paid":
         return {"handled": False}
 
@@ -115,3 +157,98 @@ async def handle_webhook_event(payload: bytes, sig_header: str) -> dict:
         sats_credited=sats if DEMO_MODE else 0,
     )
     return {"handled": True, "sats_credited": sats if DEMO_MODE else 0}
+
+
+async def _handle_subscription_checkout_completed(session: dict) -> dict:
+    subscription_id = session.get("subscription")
+    if not subscription_id:
+        return {"handled": False}
+
+    metadata = session.get("metadata") or {}
+    sats_per_cycle = int(metadata.get("sats_per_cycle") or 0)
+    interval = metadata.get("interval") or "month"
+    customer_id = session.get("customer") or ""
+
+    if sats_per_cycle <= 0:
+        return {"handled": False}
+
+    await record_stripe_subscription(
+        subscription_id=subscription_id,
+        customer_id=customer_id,
+        sats_per_cycle=sats_per_cycle,
+        interval=interval,
+    )
+    return {"handled": True, "subscription_id": subscription_id}
+
+
+async def _handle_invoice_paid(invoice: dict) -> dict:
+    subscription_id = invoice.get("subscription")
+    if not subscription_id:
+        return {"handled": False}
+
+    invoice_id = invoice["id"]
+    if await stripe_invoice_processed(invoice_id):
+        return {"handled": True, "duplicate": True}
+
+    subscription = await get_stripe_subscription(subscription_id)
+    if not subscription:
+        # Invoice for a subscription we don't have a sats mapping for (e.g. created
+        # outside this flow) — nothing to credit.
+        return {"handled": False}
+
+    sats_per_cycle = subscription["sats_per_cycle"]
+    amount_paid = invoice.get("amount_paid") or 0
+    tax_amount = invoice.get("tax") or 0
+
+    if sats_per_cycle > 0 and DEMO_MODE:
+        await credit_demo_funded_sats(sats_per_cycle)
+
+    await record_stripe_subscription_credit(
+        invoice_id=invoice_id,
+        subscription_id=subscription_id,
+        amount_usd_cents=amount_paid,
+        tax_usd_cents=tax_amount,
+        sats_credited=sats_per_cycle if DEMO_MODE else 0,
+    )
+    return {"handled": True, "sats_credited": sats_per_cycle if DEMO_MODE else 0}
+
+
+async def handle_webhook_event(payload: bytes, sig_header: str) -> dict:
+    """Verify a Stripe webhook event and credit the wallet accordingly.
+
+    - checkout.session.completed (mode=payment) -> one-off top-up, credited immediately.
+    - checkout.session.completed (mode=subscription) -> just records the subscription's
+      sats-per-cycle mapping; the first and all later charges are credited via invoice.paid.
+    - invoice.paid -> credits sats_per_cycle for the subscription's every billing cycle.
+    - customer.subscription.deleted -> marks the subscription canceled (covers
+      cancellations made directly in the Stripe dashboard).
+
+    Idempotent throughout — Stripe retries webhook deliveries, so a session or
+    invoice already recorded is skipped rather than double-credited.
+    """
+    if not STRIPE_WEBHOOK_SECRET:
+        raise StripeError("Stripe webhook is not configured — set STRIPE_WEBHOOK_SECRET")
+
+    try:
+        event = stripe.Webhook.construct_event(payload, sig_header, STRIPE_WEBHOOK_SECRET)
+    except (ValueError, stripe.error.SignatureVerificationError) as e:
+        raise StripeError(f"Invalid webhook payload: {e}") from e
+
+    event_type = event["type"]
+    # event["data"]["object"] is a StripeObject, not a plain dict — .to_dict()
+    # first so the .get() calls below work.
+    obj = event["data"]["object"].to_dict()
+
+    if event_type == "checkout.session.completed":
+        if obj.get("mode") == "subscription":
+            return await _handle_subscription_checkout_completed(obj)
+        return await _handle_onetime_checkout_completed(obj)
+
+    if event_type == "invoice.paid":
+        return await _handle_invoice_paid(obj)
+
+    if event_type == "customer.subscription.deleted":
+        await set_stripe_subscription_status(obj["id"], "canceled")
+        return {"handled": True}
+
+    return {"handled": False}

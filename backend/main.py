@@ -22,6 +22,7 @@ from backend.budget import (
 from backend.config import STRIPE_PUBLISHABLE_KEY
 from backend.db import (
     close_db,
+    get_active_stripe_subscription,
     get_db,
     get_last_session_id,
     get_session_messages,
@@ -33,6 +34,8 @@ from backend.db import (
 from backend.l402 import L402Error, create_receive_invoice, get_wallet_balance
 from backend.stripe_payments import (
     StripeError,
+    cancel_subscription,
+    create_subscription_checkout_session,
     create_topup_checkout_session,
     handle_webhook_event,
 )
@@ -176,6 +179,39 @@ async def wallet_fund_card_endpoint(req: CardFundRequest):
         return await create_topup_checkout_session(req.amount_usd)
     except StripeError as e:
         return {"error": str(e)}
+
+
+class SubscribeRequest(BaseModel):
+    amount_usd: float
+    interval: str
+
+
+@app.post("/wallet/fund/card/subscribe")
+async def wallet_fund_card_subscribe_endpoint(req: SubscribeRequest):
+    """Create a Stripe Checkout Session for a recurring card top-up."""
+    try:
+        return await create_subscription_checkout_session(req.amount_usd, req.interval)
+    except StripeError as e:
+        return {"error": str(e)}
+
+
+@app.get("/wallet/subscription")
+async def wallet_subscription_endpoint():
+    """Return the active recurring top-up subscription, if any."""
+    return {"subscription": await get_active_stripe_subscription()}
+
+
+@app.post("/wallet/subscription/cancel")
+async def wallet_subscription_cancel_endpoint():
+    """Cancel the active recurring top-up subscription."""
+    subscription = await get_active_stripe_subscription()
+    if not subscription:
+        return {"error": "No active subscription"}
+    try:
+        await cancel_subscription(subscription["subscription_id"])
+    except StripeError as e:
+        return {"error": str(e)}
+    return {"canceled": True}
 
 
 @app.post("/stripe/webhook")
