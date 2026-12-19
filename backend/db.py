@@ -320,9 +320,10 @@ async def record_stripe_topup(
     amount_usd_cents: int,
     tax_usd_cents: int,
     sats_credited: int,
-) -> None:
+) -> bool:
+    """Insert the per-session row. Returns False if the session was already recorded."""
     db = await get_db()
-    await db.execute(
+    cur = await db.execute(
         """
         INSERT INTO stripe_topups (session_id, amount_usd_cents, tax_usd_cents, sats_credited)
         VALUES (?, ?, ?, ?)
@@ -331,6 +332,7 @@ async def record_stripe_topup(
         (session_id, amount_usd_cents, tax_usd_cents, sats_credited),
     )
     await db.commit()
+    return cur.rowcount == 1
 
 
 async def record_stripe_subscription(
@@ -403,9 +405,10 @@ async def record_stripe_subscription_credit(
     amount_usd_cents: int,
     tax_usd_cents: int,
     sats_credited: int,
-) -> None:
+) -> bool:
+    """Insert the per-invoice row. Returns False if the invoice was already recorded."""
     db = await get_db()
-    await db.execute(
+    cur = await db.execute(
         """
         INSERT INTO stripe_subscription_credits
             (invoice_id, subscription_id, amount_usd_cents, tax_usd_cents, sats_credited)
@@ -415,6 +418,7 @@ async def record_stripe_subscription_credit(
         (invoice_id, subscription_id, amount_usd_cents, tax_usd_cents, sats_credited),
     )
     await db.commit()
+    return cur.rowcount == 1
 
 
 async def get_transactions(limit: int = 50) -> list[dict]:

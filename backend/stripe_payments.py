@@ -22,8 +22,6 @@ from backend.db import (
     record_stripe_subscription_credit,
     record_stripe_topup,
     set_stripe_subscription_status,
-    stripe_invoice_processed,
-    stripe_session_processed,
 )
 
 stripe.api_key = STRIPE_SECRET_KEY
@@ -137,25 +135,25 @@ async def _handle_onetime_checkout_completed(session: dict) -> dict:
         return {"handled": False}
 
     session_id = session["id"]
-    if await stripe_session_processed(session_id):
-        return {"handled": True, "duplicate": True}
-
     sats = int((session.get("metadata") or {}).get("sats") or 0)
     amount_total = session.get("amount_total") or 0
     tax_amount = (session.get("total_details") or {}).get("amount_tax") or 0
+
+    # Claim the session first; only the delivery that inserts the row credits.
+    claimed = await record_stripe_topup(
+        session_id=session_id,
+        amount_usd_cents=amount_total,
+        tax_usd_cents=tax_amount,
+        sats_credited=sats if DEMO_MODE else 0,
+    )
+    if not claimed:
+        return {"handled": True, "duplicate": True}
 
     # Demo mode only: Mintty has no live exchange integration, so a card top-up
     # can't yet mint real sats in a real Lightning wallet. It still records the
     # payment for the audit trail either way.
     if sats > 0 and DEMO_MODE:
         await credit_demo_funded_sats(sats)
-
-    await record_stripe_topup(
-        session_id=session_id,
-        amount_usd_cents=amount_total,
-        tax_usd_cents=tax_amount,
-        sats_credited=sats if DEMO_MODE else 0,
-    )
     return {"handled": True, "sats_credited": sats if DEMO_MODE else 0}
 
 
@@ -181,35 +179,71 @@ async def _handle_subscription_checkout_completed(session: dict) -> dict:
     return {"handled": True, "subscription_id": subscription_id}
 
 
+def _invoice_subscription_details(invoice: dict) -> dict:
+    """Subscription info on an invoice, for both API shapes.
+
+    API 2025-03-31 (basil) and later moved invoice.subscription to
+    invoice.parent.subscription_details.subscription; older versions keep it top-level.
+    """
+    parent = invoice.get("parent") or {}
+    details = parent.get("subscription_details") or {}
+    if details.get("subscription"):
+        return details
+    if invoice.get("subscription"):
+        legacy = invoice.get("subscription_details") or {}
+        return {"subscription": invoice["subscription"], "metadata": legacy.get("metadata") or {}}
+    return {}
+
+
+def _invoice_tax_cents(invoice: dict) -> int:
+    total_taxes = invoice.get("total_taxes")
+    if total_taxes is not None:
+        return sum(t.get("amount") or 0 for t in total_taxes)
+    return invoice.get("tax") or 0
+
+
 async def _handle_invoice_paid(invoice: dict) -> dict:
-    subscription_id = invoice.get("subscription")
+    details = _invoice_subscription_details(invoice)
+    subscription_id = details.get("subscription")
     if not subscription_id:
         return {"handled": False}
+    if not isinstance(subscription_id, str):
+        subscription_id = subscription_id.get("id")
 
     invoice_id = invoice["id"]
-    if await stripe_invoice_processed(invoice_id):
-        return {"handled": True, "duplicate": True}
 
     subscription = await get_stripe_subscription(subscription_id)
-    if not subscription:
-        # Invoice for a subscription we don't have a sats mapping for (e.g. created
-        # outside this flow) — nothing to credit.
-        return {"handled": False}
+    if subscription:
+        sats_per_cycle = subscription["sats_per_cycle"]
+    else:
+        # invoice.paid can arrive before checkout.session.completed (Stripe doesn't
+        # order events). The invoice carries a snapshot of the subscription's
+        # metadata, which create_subscription_checkout_session set.
+        metadata = details.get("metadata") or {}
+        sats_per_cycle = int(metadata.get("sats_per_cycle") or 0)
+        if sats_per_cycle <= 0:
+            return {"handled": False}
+        await record_stripe_subscription(
+            subscription_id=subscription_id,
+            customer_id=invoice.get("customer") or "",
+            sats_per_cycle=sats_per_cycle,
+            interval=metadata.get("interval") or "month",
+        )
 
-    sats_per_cycle = subscription["sats_per_cycle"]
-    amount_paid = invoice.get("amount_paid") or 0
-    tax_amount = invoice.get("tax") or 0
+    # Claim the invoice first; only the delivery that inserts the row credits.
+    # (Check-then-credit let concurrent retries of one invoice credit twice.)
+    claimed = await record_stripe_subscription_credit(
+        invoice_id=invoice_id,
+        subscription_id=subscription_id,
+        amount_usd_cents=invoice.get("amount_paid") or 0,
+        tax_usd_cents=_invoice_tax_cents(invoice),
+        sats_credited=sats_per_cycle if DEMO_MODE else 0,
+    )
+    if not claimed:
+        return {"handled": True, "duplicate": True}
 
     if sats_per_cycle > 0 and DEMO_MODE:
         await credit_demo_funded_sats(sats_per_cycle)
-
-    await record_stripe_subscription_credit(
-        invoice_id=invoice_id,
-        subscription_id=subscription_id,
-        amount_usd_cents=amount_paid,
-        tax_usd_cents=tax_amount,
-        sats_credited=sats_per_cycle if DEMO_MODE else 0,
-    )
     return {"handled": True, "sats_credited": sats_per_cycle if DEMO_MODE else 0}
 
 
